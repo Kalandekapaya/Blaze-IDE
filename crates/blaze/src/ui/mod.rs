@@ -18,4 +18,5 @@ pub mod snippet_form;
 pub mod snippets;
 pub mod ssh_view;
 pub mod start_prompt;
+pub mod transfer_form;
 pub mod widgets;

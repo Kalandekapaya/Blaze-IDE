@@ -5,6 +5,7 @@ pub mod command;
 pub mod form;
 pub mod secret;
 pub mod token;
+pub mod transfer;
 
 /// A snippet as keystrokes: each line, then Enter. No bracketed-paste markers, so the
 /// shell runs it at once. Empty lines at the end are dropped; ones inside are kept.

@@ -175,8 +175,19 @@ running on the other side. Blaze remembers which side was open.
 - **Snippets.** Saved commands, for all servers or for one. Run types the command into the
   shown server's session and presses Enter (several lines go one by one). Run is greyed out
   until that server is connected. Right-click a snippet to edit or remove it.
-- Blaze runs Windows' own `ssh.exe` (the OpenSSH Client feature), so your keys, agent and
-  `~/.ssh/config` work as usual. Blaze never writes to `~/.ssh`.
+- **Send files and Get files.** Two buttons next to a server's name, usable whether or not
+  it is connected. Send files: add files or a folder, name the folder on the server (it must
+  be there already; blank is your home folder there) and press Send. Get files: type the file
+  or folder on the server and choose where to save it. The copy runs in a small terminal
+  under the server's session, so you see its progress and answer its questions (a password,
+  a new server's key) there; it ends with Done or Failed, and Stop ends it early. Folders go
+  with everything inside them and files keep their modified time. One transfer per server
+  at a time. Blaze runs `scp` for this, with the server's saved password if it has one. The
+  other computer has to accept SSH: on a Mac that is Remote Login in System Settings, on a
+  Windows PC the OpenSSH Server feature. A path on a Windows PC is written `Documents/MOH`
+  (inside your user folder) or `C:/Users/you/Documents`.
+- Blaze runs Windows' own `ssh.exe` and `scp.exe` (the OpenSSH Client feature), so your
+  keys, agent and `~/.ssh/config` work as usual. Blaze never writes to `~/.ssh`.
 
 ### Keyboard shortcuts
 

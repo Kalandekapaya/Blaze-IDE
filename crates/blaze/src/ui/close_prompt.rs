@@ -14,7 +14,7 @@ pub fn hold_close(requested: bool, allowed: bool, running: usize) -> bool {
 }
 
 /// What closing Blaze would end.
-pub fn close_text(claude: usize, ssh: usize) -> String {
+pub fn close_text(claude: usize, ssh: usize, transfers: usize) -> String {
     let mut parts = Vec::new();
     match claude {
         0 => {}
@@ -26,19 +26,32 @@ pub fn close_text(claude: usize, ssh: usize) -> String {
         1 => parts.push("1 SSH server is connected".to_owned()),
         n => parts.push(format!("{n} SSH servers are connected")),
     }
-    let ending = match claude + ssh {
+    match transfers {
+        0 => {}
+        1 => parts.push("1 file transfer is running".to_owned()),
+        n => parts.push(format!("{n} file transfers are running")),
+    }
+    let ending = match claude + ssh + transfers {
         0 => return "Nothing is running any more.".to_owned(),
         1 => "Closing Blaze ends it.",
         _ => "Closing Blaze ends them all.",
     };
-    format!("{}. {ending}", parts.join(" and "))
+    let listed = match parts.as_slice() {
+        [first, second, third] => format!("{first}, {second} and {third}"),
+        _ => parts.join(" and "),
+    };
+    format!("{listed}. {ending}")
 }
 
 pub fn show(app: &mut App, ctx: &egui::Context, actions: &mut Vec<Action>) {
     if !app.close_prompt {
         return;
     }
-    let text = close_text(app.total_running(), app.ssh_connected_count());
+    let text = close_text(
+        app.total_running(),
+        app.ssh_connected_count(),
+        app.transfers_running(),
+    );
     let t = colors_of(ctx.global_style().visuals.dark_mode);
     let frame = Frame::new()
         .fill(t.bg_panel)
@@ -156,17 +169,26 @@ mod tests {
     #[test]
     fn the_text_says_what_closing_ends() {
         assert_eq!(
-            close_text(2, 1),
+            close_text(2, 1, 0),
             "2 Claude sessions are running and 1 SSH server is connected. Closing Blaze ends them all."
         );
         assert_eq!(
-            close_text(1, 0),
+            close_text(1, 0, 0),
             "1 Claude session is running. Closing Blaze ends it."
         );
         assert_eq!(
-            close_text(0, 2),
+            close_text(0, 2, 0),
             "2 SSH servers are connected. Closing Blaze ends them all."
         );
-        assert_eq!(close_text(0, 0), "Nothing is running any more.");
+        assert_eq!(close_text(0, 0, 0), "Nothing is running any more.");
+        assert_eq!(
+            close_text(0, 0, 1),
+            "1 file transfer is running. Closing Blaze ends it."
+        );
+        assert_eq!(
+            close_text(1, 1, 2),
+            "1 Claude session is running, 1 SSH server is connected and 2 file transfers \
+             are running. Closing Blaze ends them all."
+        );
     }
 }

@@ -25,18 +25,44 @@ pub fn ssh_program() -> String {
 
 /// [`ssh_program`] with the lookups passed in.
 pub fn pick_ssh(system_root: Option<&OsStr>, exists: &dyn Fn(&Path) -> bool) -> String {
+    pick_tool("ssh", system_root, exists)
+}
+
+/// An OpenSSH program (`ssh`, `scp`): Windows' own copy, else the one on PATH.
+pub fn pick_tool(
+    name: &str,
+    system_root: Option<&OsStr>,
+    exists: &dyn Fn(&Path) -> bool,
+) -> String {
     if cfg!(windows)
         && let Some(root) = system_root
     {
-        let ssh = Path::new(root)
+        let tool = Path::new(root)
             .join("System32")
             .join("OpenSSH")
-            .join("ssh.exe");
-        if exists(&ssh) {
-            return ssh.to_string_lossy().into_owned();
+            .join(format!("{name}.exe"));
+        if exists(&tool) {
+            return tool.to_string_lossy().into_owned();
         }
     }
-    "ssh".to_owned()
+    name.to_owned()
+}
+
+/// What makes ssh ask Blaze, not the terminal, for the server's saved password. Empty
+/// without a helper. scp starts ssh itself and hands this on.
+pub fn helper_env(server: &Server, helper: Option<&Helper>) -> HashMap<String, String> {
+    let mut env = HashMap::new();
+    if let Some(h) = helper {
+        env.insert("SSH_ASKPASS".into(), h.exe.to_string_lossy().into_owned());
+        env.insert("SSH_ASKPASS_REQUIRE".into(), "force".into());
+        env.insert(MODE_VAR.into(), "1".into());
+        env.insert(SERVER_VAR.into(), h.server_id.clone());
+        env.insert(TOKEN_VAR.into(), h.token.clone());
+        // So the helper gives the password only to this server's own login question.
+        env.insert(USER_VAR.into(), server.user.clone());
+        env.insert(HOST_VAR.into(), server.host.clone());
+    }
+    env
 }
 
 /// The terminal running ssh to `server`. The host and user were checked by the form, and
@@ -55,22 +81,11 @@ pub fn ssh_options(program: String, server: &Server, helper: Option<&Helper>) ->
     ]
     .map(str::to_owned)
     .to_vec();
-    let mut env = HashMap::new();
-    if let Some(h) = helper {
-        env.insert("SSH_ASKPASS".into(), h.exe.to_string_lossy().into_owned());
-        env.insert("SSH_ASKPASS_REQUIRE".into(), "force".into());
-        env.insert(MODE_VAR.into(), "1".into());
-        env.insert(SERVER_VAR.into(), h.server_id.clone());
-        env.insert(TOKEN_VAR.into(), h.token.clone());
-        // So the helper gives the password only to this server's own login question.
-        env.insert(USER_VAR.into(), server.user.clone());
-        env.insert(HOST_VAR.into(), server.host.clone());
-    }
     TerminalOptions {
         program: Some(program),
         args,
         cwd: dirs::home_dir(),
-        env,
+        env: helper_env(server, helper),
         ..Default::default()
     }
 }

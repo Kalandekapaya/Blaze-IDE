@@ -21,6 +21,7 @@ use crate::shortcuts::{self, Shortcut};
 use crate::ssh::command::{Helper, ssh_options, ssh_program};
 use crate::ssh::form::{ServerForm, SnippetForm};
 use crate::ssh::token::Token;
+use crate::ssh::transfer::{self, Direction, TransferForm, scp_options, scp_program};
 use crate::ssh::{run_bytes, secret};
 use crate::status;
 use crate::stopper::{StopAction, Stopper};
@@ -32,6 +33,7 @@ use crate::workers::files::{
 use crate::workers::folder_picker::FolderPicker;
 use crate::workers::git::{self as git_worker, GitWorker};
 use crate::workers::local_models::ModelLister;
+use crate::workers::path_picker::{PathPicker, Pick};
 use crate::workers::ports::{self as ports_worker, PortsWorker};
 use crate::workers::preview::{PreviewWorker, Timing, this_program};
 use crate::workers::sessions::{self, Cmd, Detected, Detection, Event, FolderInfo, SessionWorker};
@@ -94,6 +96,22 @@ pub struct SshLive {
 }
 
 impl SshLive {
+    pub fn running(&self) -> bool {
+        self.term.is_running()
+    }
+}
+
+/// A file transfer Blaze started for a server (scp in a terminal), running or ended.
+pub struct TransferLive {
+    pub server: String,
+    pub term: Terminal,
+    /// What it does, in one line.
+    pub summary: String,
+    /// Lets the askpass helper give the saved password once on this connection.
+    _token: Option<Token>,
+}
+
+impl TransferLive {
     pub fn running(&self) -> bool {
         self.term.is_running()
     }
@@ -221,6 +239,19 @@ pub enum Action {
     SaveServer,
     CloseServerForm,
     RemoveServer(String),
+    /// The form to send files to a server or get files from it.
+    OpenTransfer(String, Direction),
+    CloseTransferForm,
+    /// Open the system's picker for the transfer form.
+    PickForTransfer(Pick),
+    /// Take one file or folder off the form's list.
+    DropTransferItem(usize),
+    /// Run the form's transfer.
+    StartTransfer,
+    /// Stop a server's running transfer.
+    StopTransfer(String),
+    /// Put away a server's ended transfer.
+    DismissTransfer(String),
     /// The snippet form: none to add, else the snippet to edit.
     OpenSnippetForm(Option<String>),
     SaveSnippet,
@@ -266,6 +297,11 @@ pub struct App {
     pub ssh: Vec<SshLive>,
     pub server_form: Option<ServerForm>,
     pub snippet_form: Option<SnippetForm>,
+    /// File transfers, at most one per server.
+    pub transfers: Vec<TransferLive>,
+    pub transfer_form: Option<TransferForm>,
+    /// The folder last sent to on each server (by id), until Blaze closes.
+    sent_to: HashMap<String, String>,
     /// A session waiting for the answer to "where should it run?".
     pub start_prompt: Option<StartPrompt>,
     /// The Local model dialog, when open.
@@ -289,6 +325,8 @@ pub struct App {
     /// Runs the helper process that decodes previews.
     preview: PreviewWorker,
     picker: FolderPicker,
+    /// Picks files and folders for the transfer form.
+    path_picker: PathPicker,
     /// Lists a local server's models for the Local model dialog.
     lister: ModelLister,
     /// Sends the title-bar theme again when winit drops it.
@@ -341,6 +379,9 @@ impl App {
             ssh: Vec::new(),
             server_form: None,
             snippet_form: None,
+            transfers: Vec::new(),
+            transfer_form: None,
+            sent_to: HashMap::new(),
             start_prompt: None,
             local_form: None,
             close_prompt: false,
@@ -356,6 +397,7 @@ impl App {
             ports_worker: ports_worker::spawn(ctx.clone()),
             preview,
             picker: FolderPicker::default(),
+            path_picker: PathPicker::default(),
             lister: ModelLister::default(),
             title_bar: theme::TitleBar::default(),
         };
@@ -411,6 +453,28 @@ impl App {
 
     pub fn ssh_connected_count(&self) -> usize {
         self.ssh.iter().filter(|s| s.running()).count()
+    }
+
+    pub fn transfer_index(&self, server: &str) -> Option<usize> {
+        self.transfers.iter().position(|t| t.server == server)
+    }
+
+    pub fn transfer_running(&self, server: &str) -> bool {
+        self.transfer_index(server)
+            .is_some_and(|i| self.transfers[i].running())
+    }
+
+    pub fn transfers_running(&self) -> usize {
+        self.transfers.iter().filter(|t| t.running()).count()
+    }
+
+    pub fn path_picker_open(&self) -> bool {
+        self.path_picker.is_open()
+    }
+
+    /// One of SSH mode's dialogs is open.
+    pub fn ssh_form_open(&self) -> bool {
+        self.server_form.is_some() || self.snippet_form.is_some() || self.transfer_form.is_some()
     }
 
     /// The server shown in SSH mode, if it still exists.
@@ -785,6 +849,19 @@ impl App {
         {
             add.set_folder(path.display().to_string());
         }
+        if let Some(picked) = self.path_picker.poll()
+            && let Some(form) = &mut self.transfer_form
+        {
+            match form.direction {
+                Direction::Send => form.add_items(picked),
+                Direction::Get => {
+                    if let Some(folder) = picked.first() {
+                        form.into = folder.display().to_string();
+                    }
+                }
+            }
+            form.error = None;
+        }
     }
 
     /// Send the Folder field to the worker once typing pauses.
@@ -1038,6 +1115,38 @@ impl App {
                 self.focus_terminal = true;
             }
             Action::RemoveServer(id) => self.remove_server(&id),
+            Action::OpenTransfer(id, direction) => self.open_transfer(&id, direction),
+            Action::CloseTransferForm => {
+                self.transfer_form = None;
+                self.focus_terminal = true;
+            }
+            Action::PickForTransfer(pick) => {
+                let title = match pick {
+                    Pick::Files => "Choose files to send",
+                    Pick::Folder => "Choose a folder",
+                };
+                self.path_picker.open(ctx, pick, title, self.home.clone());
+            }
+            Action::DropTransferItem(index) => {
+                if let Some(form) = &mut self.transfer_form
+                    && index < form.items.len()
+                {
+                    form.items.remove(index);
+                }
+            }
+            Action::StartTransfer => self.start_transfer(ctx),
+            Action::StopTransfer(id) => {
+                if let Some(i) = self.transfer_index(&id) {
+                    self.transfers[i].term.shutdown();
+                }
+            }
+            Action::DismissTransfer(id) => {
+                // Only an ended one: Stop comes first for a running transfer.
+                if !self.transfer_running(&id) {
+                    self.drop_transfer(&id);
+                }
+                self.focus_terminal = true;
+            }
             Action::OpenSnippetForm(id) => {
                 self.snippet_form = match id {
                     None => Some(SnippetForm::new(None)),
@@ -1078,30 +1187,120 @@ impl App {
         self.focus_terminal = true;
     }
 
+    /// With a saved password, ssh asks Blaze (once per connection) instead of the
+    /// terminal. If that can't be set up, ssh simply asks in the terminal.
+    fn password_helper(server: &Server) -> (Option<Token>, Option<Helper>) {
+        if !secret::exists(&secret::target(&server.id)) {
+            return (None, None);
+        }
+        match (Token::create(), std::env::current_exe()) {
+            (Ok(t), Ok(exe)) => {
+                let helper = Helper {
+                    exe,
+                    server_id: server.id.clone(),
+                    token: t.name().to_owned(),
+                };
+                (Some(t), Some(helper))
+            }
+            (Err(e), _) | (_, Err(e)) => {
+                log::warn!("ssh will ask for the password in the terminal: {e}");
+                (None, None)
+            }
+        }
+    }
+
+    /// Open the Send files / Get files form for a server. One transfer per server at a
+    /// time: a second would ask its questions in a terminal nobody is looking at.
+    fn open_transfer(&mut self, server_id: &str, direction: Direction) {
+        if self.cfg.server(server_id).is_none() {
+            return;
+        }
+        if self.transfer_running(server_id) {
+            self.notice = Some("A transfer with this server is still running.".to_owned());
+            return;
+        }
+        let remote = self.sent_to.get(server_id).map_or("", String::as_str);
+        let into = self
+            .home
+            .as_ref()
+            .map(|home| {
+                let downloads = home.join("Downloads");
+                if downloads.is_dir() {
+                    downloads
+                } else {
+                    home.clone()
+                }
+            })
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        self.transfer_form = Some(TransferForm::new(server_id, direction, remote, &into));
+    }
+
+    /// Run the form's transfer: scp in a terminal under the server's session.
+    fn start_transfer(&mut self, ctx: &egui::Context) {
+        let Some(form) = self.transfer_form.as_ref() else {
+            return;
+        };
+        let Some(server) = self.cfg.server(&form.server).cloned() else {
+            self.transfer_form = None;
+            return;
+        };
+        let checked = if self.transfer_running(&server.id) {
+            Err("A transfer with this server is still running.".to_owned())
+        } else {
+            form.check(&transfer::look, self.home.as_deref())
+        };
+        let wanted = match checked {
+            Ok(wanted) => wanted,
+            Err(message) => return self.transfer_error(message),
+        };
+        let (token, helper) = Self::password_helper(&server);
+        let options = scp_options(scp_program(), &server, &wanted, helper.as_ref());
+        match Terminal::spawn(ctx, options) {
+            Ok(term) => {
+                if wanted.direction == Direction::Send {
+                    let folder = if wanted.remote == "." {
+                        ""
+                    } else {
+                        &wanted.remote
+                    };
+                    self.sent_to.insert(server.id.clone(), folder.to_owned());
+                }
+                self.drop_transfer(&server.id);
+                self.transfers.push(TransferLive {
+                    summary: transfer::summary(&wanted, &server.name, self.home.as_deref()),
+                    server: server.id.clone(),
+                    term,
+                    _token: token,
+                });
+                self.transfer_form = None;
+                self.select_server(&server.id);
+            }
+            Err(e) => self.transfer_error(format!("Couldn't start scp: {e}")),
+        }
+    }
+
+    /// Show a message in the transfer form.
+    fn transfer_error(&mut self, message: String) {
+        if let Some(form) = &mut self.transfer_form {
+            form.error = Some(message);
+        }
+    }
+
+    /// Forget a server's transfer, ending it if it still runs.
+    fn drop_transfer(&mut self, server_id: &str) {
+        if let Some(i) = self.transfer_index(server_id) {
+            let mut live = self.transfers.remove(i);
+            live.term.shutdown();
+        }
+    }
+
     /// Start ssh for a server, replacing its ended session if there is one.
     fn connect(&mut self, ctx: &egui::Context, server_id: &str) {
         let Some(server) = self.cfg.server(server_id).cloned() else {
             return;
         };
-        // With a saved password, ssh asks Blaze (once per connection) instead of the
-        // terminal. If that can't be set up, ssh simply asks in the terminal.
-        let mut token = None;
-        let mut helper = None;
-        if secret::exists(&secret::target(&server.id)) {
-            match (Token::create(), std::env::current_exe()) {
-                (Ok(t), Ok(exe)) => {
-                    helper = Some(Helper {
-                        exe,
-                        server_id: server.id.clone(),
-                        token: t.name().to_owned(),
-                    });
-                    token = Some(t);
-                }
-                (Err(e), _) | (_, Err(e)) => {
-                    log::warn!("ssh will ask for the password in the terminal: {e}");
-                }
-            }
-        }
+        let (token, helper) = Self::password_helper(&server);
         let options = ssh_options(ssh_program(), &server, helper.as_ref());
         match Terminal::spawn(ctx, options) {
             Ok(term) => {
@@ -1160,9 +1359,15 @@ impl App {
     }
 
     fn remove_server(&mut self, id: &str) {
-        // The menu offers Remove only when disconnected; never end a live session here.
-        if self.ssh_running(id) {
+        // The menu offers Remove only when disconnected; never end a live session or a
+        // running transfer here.
+        if self.ssh_running(id) || self.transfer_running(id) {
             return;
+        }
+        self.drop_transfer(id);
+        self.sent_to.remove(id);
+        if self.transfer_form.as_ref().is_some_and(|f| f.server == id) {
+            self.transfer_form = None;
         }
         if let Some(i) = self.ssh_index(id) {
             let mut live = self.ssh.remove(i);
@@ -1253,7 +1458,7 @@ impl App {
     /// Closing the window with sessions running asks first ("Close Blaze?").
     fn hold_close(&mut self, ctx: &egui::Context) {
         let requested = ctx.input(|i| i.viewport().close_requested());
-        let running = self.total_running() + self.ssh_connected_count();
+        let running = self.total_running() + self.ssh_connected_count() + self.transfers_running();
         if ui::close_prompt::hold_close(requested, self.allow_close, running) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if !self.close_prompt {
@@ -1268,8 +1473,7 @@ impl App {
         if self.add.is_some()
             || self.modal_open()
             || self.renaming.is_some()
-            || self.server_form.is_some()
-            || self.snippet_form.is_some()
+            || self.ssh_form_open()
         {
             return;
         }
@@ -1315,7 +1519,16 @@ impl App {
     /// The terminal on screen has the keyboard.
     fn terminal_has_keys(&self, ctx: &egui::Context) -> bool {
         let term = if self.cfg.ui.mode == Mode::Ssh {
-            let Some(i) = self.active_server().and_then(|s| self.ssh_index(&s.id)) else {
+            let Some(server) = self.active_server() else {
+                return false;
+            };
+            // A transfer's terminal takes the keys too (a password, "yes").
+            if let Some(i) = self.transfer_index(&server.id)
+                && ctx.memory(|m| m.has_focus(TerminalView::id(&self.transfers[i].term)))
+            {
+                return true;
+            }
+            let Some(i) = self.ssh_index(&server.id) else {
                 return false;
             };
             &self.ssh[i].term
@@ -1678,6 +1891,7 @@ impl eframe::App for App {
         }
         ui::server_form::show(self, &ctx, &mut actions);
         ui::snippet_form::show(self, &ctx, &mut actions);
+        ui::transfer_form::show(self, &ctx, &mut actions);
         ui::close_prompt::show(self, &ctx, &mut actions);
         if !self.close_prompt {
             // The dialog is opened from the question too, and then shows in its place.
@@ -1745,6 +1959,9 @@ impl eframe::App for App {
             live.term.shutdown();
         }
         for live in &mut self.ssh {
+            live.term.shutdown();
+        }
+        for live in &mut self.transfers {
             live.term.shutdown();
         }
         // The sessions end with their terminals. Anything else they started (a browser

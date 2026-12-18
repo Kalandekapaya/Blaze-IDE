@@ -1,10 +1,11 @@
 //! Center in SSH mode: the selected server's terminal, or what to do next.
 
 use blaze_term::{LinkTarget, TerminalView};
-use egui::{Align, CentralPanel, Frame, Layout, Margin, Panel, RichText, Ui, pos2};
+use egui::{Align, CentralPanel, Frame, Label, Layout, Margin, Panel, RichText, Ui, pos2};
 
 use crate::app::{Action, App};
 use crate::config::Server;
+use crate::ssh::transfer::{Direction, Outcome, outcome};
 use crate::theme::*;
 use crate::ui::session_view::{centered, notice_bar, terminal_frame_ui};
 use crate::ui::widgets::*;
@@ -17,12 +18,86 @@ pub fn show(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         no_server(ui, actions);
         return;
     };
-    let Some(i) = app.ssh_index(&server.id) else {
-        not_connected(ui, &server, actions);
+    let session = app.ssh_index(&server.id);
+    let running = session.map(|i| app.ssh[i].running());
+    let busy = app.transfer_running(&server.id);
+    header(ui, &server, running, busy, actions);
+    transfer_panel(app, ui, &server, actions);
+    match session {
+        Some(i) => body(app, ui, &server, i, actions),
+        None => not_connected(ui, &server, actions),
+    }
+}
+
+/// Height of the panel a transfer shows in, under the server's terminal.
+const TRANSFER_HEIGHT: f32 = 188.0;
+
+/// The server's transfer, running or ended: what it does, how it stands, and scp's own
+/// terminal, where its progress shows and its questions are answered.
+fn transfer_panel(app: &mut App, ui: &mut Ui, server: &Server, actions: &mut Vec<Action>) {
+    let Some(i) = app.transfer_index(&server.id) else {
         return;
     };
-    header(ui, &server, app.ssh[i].running(), actions);
-    body(app, ui, &server, i, actions);
+    let t = colors(ui);
+    Panel::bottom("ssh_transfer")
+        .exact_size(TRANSFER_HEIGHT)
+        .frame(Frame::new().fill(t.bg_window))
+        .show(ui, |ui| {
+            let live = &app.transfers[i];
+            let state = outcome(live.running(), live.term.exit_code());
+            Frame::new()
+                .inner_margin(Margin {
+                    left: 18,
+                    right: 14,
+                    top: 6,
+                    bottom: 6,
+                })
+                .show(ui, |ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if state == Outcome::Running {
+                            if text_button(ui, "Stop", t.text_secondary).clicked() {
+                                actions.push(Action::StopTransfer(server.id.clone()));
+                            }
+                        } else if text_button(ui, "Close", t.text_secondary).clicked() {
+                            actions.push(Action::DismissTransfer(server.id.clone()));
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            let color = match state {
+                                Outcome::Running => t.running,
+                                Outcome::Done => t.text_secondary,
+                                Outcome::Failed(_) | Outcome::Ended => t.error,
+                            };
+                            ui.label(
+                                RichText::new(state.text())
+                                    .font(strong_font(SMALL_SIZE))
+                                    .color(color),
+                            );
+                            ui.add(
+                                Label::new(
+                                    RichText::new(&live.summary)
+                                        .size(SMALL_SIZE)
+                                        .color(t.text_muted),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&live.summary);
+                        });
+                    });
+                });
+            terminal_frame_ui(ui, |ui| {
+                let quiet = !app.modal_open() && !app.ssh_form_open();
+                let running = app.transfers[i].running();
+                let term = &mut app.transfers[i].term;
+                // While it runs, its questions come first: it takes the keyboard.
+                let wants_focus = app.focus_terminal || ui.ctx().memory(|m| m.focused().is_none());
+                if running && wants_focus && quiet {
+                    ui.ctx()
+                        .memory_mut(|m| m.request_focus(TerminalView::id(term)));
+                    app.focus_terminal = false;
+                }
+                TerminalView::new(term, &app.font).show(ui);
+            });
+        });
 }
 
 fn no_server(ui: &mut Ui, actions: &mut Vec<Action>) {
@@ -64,8 +139,16 @@ fn not_connected(ui: &mut Ui, server: &Server, actions: &mut Vec<Action>) {
         });
 }
 
-/// Name and `user@host:port`, with Disconnect or Connect on the right.
-fn header(ui: &mut Ui, server: &Server, running: bool, actions: &mut Vec<Action>) {
+/// Name and `user@host:port`. On the right: Disconnect or Connect once the server has a
+/// session (`running`), then Get files and Send files, which wait while a transfer runs
+/// (`busy`).
+fn header(
+    ui: &mut Ui,
+    server: &Server,
+    running: Option<bool>,
+    busy: bool,
+    actions: &mut Vec<Action>,
+) {
     let t = colors(ui);
     Panel::top("ssh_header")
         .exact_size(52.0)
@@ -77,13 +160,28 @@ fn header(ui: &mut Ui, server: &Server, running: bool, actions: &mut Vec<Action>
         }))
         .show(ui, |ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if running {
+                // With no session yet, Connect is in the middle of the window instead.
+                if running == Some(true) {
                     if outlined_button(ui, "Disconnect").clicked() {
                         actions.push(Action::DisconnectServer(server.id.clone()));
                     }
-                } else if outlined_button(ui, "Connect").clicked() {
+                } else if running == Some(false) && outlined_button(ui, "Connect").clicked() {
                     actions.push(Action::ConnectServer(server.id.clone()));
                 }
+                ui.add_enabled_ui(!busy, |ui| {
+                    for (text, direction) in [
+                        ("Get files", Direction::Get),
+                        ("Send files", Direction::Send),
+                    ] {
+                        if outlined_button(ui, text)
+                            .on_disabled_hover_text("A transfer with this server is running.")
+                            .clicked()
+                        {
+                            actions.push(Action::OpenTransfer(server.id.clone(), direction));
+                        }
+                    }
+                });
+                let running = running == Some(true);
                 let rest = ui.available_rect_before_wrap();
                 let painter = ui.painter();
                 let mut x = rest.left();
@@ -107,10 +205,12 @@ fn body(app: &mut App, ui: &mut Ui, server: &Server, i: usize, actions: &mut Vec
             if !app.ssh[i].running() {
                 disconnected_banner(ui, server, app.ssh[i].term.exit_code(), actions);
             }
-            let modal = app.modal_open();
+            // A running transfer's terminal takes the keyboard first (see `transfer_panel`).
+            let quiet =
+                !app.modal_open() && !app.ssh_form_open() && !app.transfer_running(&server.id);
             let term = &mut app.ssh[i].term;
             let wants_focus = app.focus_terminal || ui.ctx().memory(|m| m.focused().is_none());
-            if wants_focus && !modal && app.server_form.is_none() && app.snippet_form.is_none() {
+            if wants_focus && quiet {
                 ui.ctx()
                     .memory_mut(|m| m.request_focus(TerminalView::id(term)));
                 app.focus_terminal = false;

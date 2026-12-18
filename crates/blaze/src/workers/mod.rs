@@ -6,6 +6,7 @@ pub mod files;
 pub mod folder_picker;
 pub mod git;
 pub mod local_models;
+pub mod path_picker;
 pub mod ports;
 pub mod preview;
 pub mod sessions;
